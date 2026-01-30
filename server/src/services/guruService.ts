@@ -1,6 +1,6 @@
 import { config } from '../config.js';
 import { tokenService } from './tokenService.js';
-import { GuruCollection, GuruFolder, GuruCard, ResourceNode, ContentProvider } from '../types/index.js';
+import { GuruCollection, GuruFolder, GuruCard, ResourceNode, ContentProvider, PaginatedResponse } from '../types/index.js';
 
 class GuruService implements ContentProvider {
   /**
@@ -150,12 +150,12 @@ class GuruService implements ContentProvider {
   /**
    * Get items (cards and folders) directly within a folder
    */
-  async getFolderItems(folderId: string, token?: string, cardDetail: 'BASIC' | 'FULL' = 'BASIC'): Promise<ResourceNode[]> {
+  async getFolderItems(folderId: string, pageToken?: string, cardDetail: 'BASIC' | 'FULL' = 'BASIC'): Promise<PaginatedResponse<ResourceNode>> {
     let endpoint = `/folders/${folderId}/items`;
     const params = new URLSearchParams();
     
-    if (token) {
-      params.append('token', token);
+    if (pageToken) {
+      params.append('token', pageToken);
     }
     if (cardDetail) {
       params.append('cardDetail', cardDetail);
@@ -168,12 +168,16 @@ class GuruService implements ContentProvider {
     console.log(`📡 Fetching folder items: ${endpoint}`);
     
     const response = await this.guruFetch(endpoint);
-    const items: Array<GuruCard | GuruFolder> = await this.parseJsonResponse(response);
+    const data = await this.parseJsonResponse<any>(response);
+    
+    // Guru API may return paginated response with items and nextToken
+    const items: Array<GuruCard | GuruFolder> = Array.isArray(data) ? data : (data.items || []);
+    const nextToken = data.nextToken || data.token;
     
     console.log(`✅ Found ${items.length} items in folder`);
 
     // Map items to ResourceNodes, detecting type based on properties
-    return items.map(item => {
+    const nodes = items.map(item => {
       // Folders have 'title' property, cards have 'preferredPhrase'
       const isFolder = 'title' in item;
       
@@ -212,57 +216,99 @@ class GuruService implements ContentProvider {
         };
       }
     });
+    
+    return {
+      items: nodes,
+      nextPageToken: nextToken,
+      hasMore: !!nextToken,
+    };
   }
 
   /**
    * Get children of a node (folders or cards depending on parent type)
    */
-  async getChildren(parentId: string, parentKind: string): Promise<ResourceNode[]> {
+  async getChildren(parentId: string, parentKind: string, pageToken?: string): Promise<PaginatedResponse<ResourceNode>> {
     if (parentKind === 'collection') {
       // For collections, we can show folders or cards
       // Let's try to get folders first, if none, get cards
       try {
         const folders = await this.getFolders();
         // Filter folders that belong to this collection (if API provides that)
-        // For now, return all folders
+        // For now, return all folders without pagination
         if (folders.length > 0) {
-          return folders;
+          return {
+            items: folders,
+            hasMore: false,
+          };
         }
       } catch (error) {
         console.log('No folders found or error fetching folders');
       }
       // If no folders, get cards directly for this collection
-      return this.getCards(parentId);
+      const cards = await this.getCards(parentId);
+      return {
+        items: cards,
+        hasMore: false,
+      };
     } else if (parentKind === 'folder') {
-      // Use the new folder items endpoint
-      return this.getFolderItems(parentId);
+      // Use the new folder items endpoint with pagination
+      return this.getFolderItems(parentId, pageToken);
     }
 
-    return [];
+    return {
+      items: [],
+      hasMore: false,
+    };
+  }
+
+  /**
+   * Get root nodes - return collections
+   */
+  async getRootNodes(pageToken?: string): Promise<PaginatedResponse<ResourceNode>> {
+    const collections = await this.getCollections();
+    // Collections endpoint doesn't seem to support pagination
+    return {
+      items: collections,
+      hasMore: false,
+    };
   }
 
   /**
    * Search for cards
    */
-  async search(query: string): Promise<ResourceNode[]> {
-    const response = await this.guruFetch(`/search/cardmgr?q=${encodeURIComponent(query)}`);
-    const cards: GuruCard[] = await this.parseJsonResponse(response);
+  async search(query: string, pageToken?: string): Promise<PaginatedResponse<ResourceNode>> {
+    // Add pagination parameter if Guru search supports it
+    let endpoint = `/search/cardmgr?q=${encodeURIComponent(query)}`;
+    if (pageToken) {
+      endpoint += `&token=${pageToken}`;
+    }
+    
+    const response = await this.guruFetch(endpoint);
+    const data = await this.parseJsonResponse<any>(response);
+    
+    // Handle both array and paginated response formats
+    const cards: GuruCard[] = Array.isArray(data) ? data : (data.results || data.items || []);
+    const nextToken = data.nextToken || data.token;
 
-    return cards.map(card => ({
-      id: card.id,
-      provider: 'guru',
-      kind: 'card',
-      name: card.preferredPhrase,
-      isContainer: false,
-      isSelectable: true,
-      parentId: card.collection?.id,
-      childrenHint: 'none' as const,
-      metadata: {
-        slug: card.slug,
-        collection: card.collection,
-        folders: card.folders,
-      },
-    }));
+    return {
+      items: cards.map(card => ({
+        id: card.id,
+        provider: 'guru',
+        kind: 'card',
+        name: card.preferredPhrase,
+        isContainer: false,
+        isSelectable: true,
+        parentId: card.collection?.id,
+        childrenHint: 'none' as const,
+        metadata: {
+          slug: card.slug,
+          collection: card.collection,
+          folders: card.folders,
+        },
+      })),
+      nextPageToken: nextToken,
+      hasMore: !!nextToken,
+    };
   }
 }
 

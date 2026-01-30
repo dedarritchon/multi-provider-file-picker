@@ -14,12 +14,22 @@ export interface ResourceNode {
 }
 
 /**
+ * Paginated response wrapper for resource nodes
+ */
+export interface PaginatedResponse<T> {
+  items: T[];
+  nextPageToken?: string;  // Opaque token for next page (provider-specific)
+  hasMore: boolean;        // Whether more results exist
+  totalCount?: number;     // Optional total count (not all providers support this)
+}
+
+/**
  * Generic provider adapter interface
  */
 export interface ProviderAdapter {
-  getRootNodes(): Promise<ResourceNode[]>;
-  getChildren(nodeId: string): Promise<ResourceNode[]>;
-  search?(query: string): Promise<ResourceNode[]>;
+  getRootNodes(pageToken?: string): Promise<PaginatedResponse<ResourceNode>>;
+  getChildren(nodeId: string, nodeKind?: string, pageToken?: string): Promise<PaginatedResponse<ResourceNode>>;
+  search?(query: string, pageToken?: string): Promise<PaginatedResponse<ResourceNode>>;
 }
 
 /**

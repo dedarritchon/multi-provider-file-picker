@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { ProviderAdapter, ResourceNode, ResourceSelection } from '../types';
+import { ProviderAdapter, ResourceNode, ResourceSelection, PaginatedResponse } from '../types';
 import { ResourceItem } from './ResourceItem';
 import { Search, ArrowLeft, Loader } from 'lucide-react';
 import './ResourcePicker.css';
@@ -16,12 +16,21 @@ export function ResourcePicker({
   multiSelect = true,
 }: ResourcePickerProps) {
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [currentNodes, setCurrentNodes] = useState<ResourceNode[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [selectedNodes, setSelectedNodes] = useState<Map<string, ResourceNode>>(new Map());
   const [navigationStack, setNavigationStack] = useState<ResourceNode[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
+  const [nextPageToken, setNextPageToken] = useState<string | undefined>();
+  const [hasMore, setHasMore] = useState(false);
+  const [currentContext, setCurrentContext] = useState<{
+    type: 'root' | 'navigation' | 'search';
+    nodeId?: string;
+    nodeKind?: string;
+    query?: string;
+  }>({ type: 'root' });
 
   // Load root nodes on mount
   useEffect(() => {
@@ -46,9 +55,12 @@ export function ResourcePicker({
     setLoading(true);
     setError(null);
     try {
-      const nodes = await adapter.getRootNodes();
-      setCurrentNodes(nodes);
+      const response: PaginatedResponse<ResourceNode> = await adapter.getRootNodes();
+      setCurrentNodes(response.items);
+      setNextPageToken(response.nextPageToken);
+      setHasMore(response.hasMore);
       setNavigationStack([]);
+      setCurrentContext({ type: 'root' });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load resources');
     } finally {
@@ -63,13 +75,49 @@ export function ResourcePicker({
     setError(null);
     try {
       // Pass node kind to adapter so backend knows what type of children to fetch
-      const children = await (adapter as any).getChildren(node.id, node.kind);
-      setCurrentNodes(children);
+      const response: PaginatedResponse<ResourceNode> = await adapter.getChildren(node.id, node.kind);
+      setCurrentNodes(response.items);
+      setNextPageToken(response.nextPageToken);
+      setHasMore(response.hasMore);
       setNavigationStack([...navigationStack, node]);
+      setCurrentContext({ type: 'navigation', nodeId: node.id, nodeKind: node.kind });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load children');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleLoadMore = async () => {
+    if (!hasMore || !nextPageToken || loadingMore) return;
+
+    setLoadingMore(true);
+    setError(null);
+
+    try {
+      let response: PaginatedResponse<ResourceNode>;
+
+      if (currentContext.type === 'root') {
+        response = await adapter.getRootNodes(nextPageToken);
+      } else if (currentContext.type === 'navigation' && currentContext.nodeId && currentContext.nodeKind) {
+        response = await adapter.getChildren(currentContext.nodeId, currentContext.nodeKind, nextPageToken);
+      } else if (currentContext.type === 'search' && currentContext.query) {
+        if (!adapter.search) {
+          throw new Error('Search not supported');
+        }
+        response = await adapter.search(currentContext.query, nextPageToken);
+      } else {
+        throw new Error('Invalid context for loading more');
+      }
+
+      // Append new items to existing ones
+      setCurrentNodes([...currentNodes, ...response.items]);
+      setNextPageToken(response.nextPageToken);
+      setHasMore(response.hasMore);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load more items');
+    } finally {
+      setLoadingMore(false);
     }
   };
 
@@ -89,8 +137,11 @@ export function ResourcePicker({
       setLoading(true);
       setError(null);
       try {
-        const children = await (adapter as any).getChildren(parent.id, parent.kind);
-        setCurrentNodes(children);
+        const response: PaginatedResponse<ResourceNode> = await adapter.getChildren(parent.id, parent.kind);
+        setCurrentNodes(response.items);
+        setNextPageToken(response.nextPageToken);
+        setHasMore(response.hasMore);
+        setCurrentContext({ type: 'navigation', nodeId: parent.id, nodeKind: parent.kind });
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Failed to load children');
       } finally {
@@ -115,8 +166,11 @@ export function ResourcePicker({
     setError(null);
     
     try {
-      const children = await (adapter as any).getChildren(targetNode.id, targetNode.kind);
-      setCurrentNodes(children);
+      const response: PaginatedResponse<ResourceNode> = await adapter.getChildren(targetNode.id, targetNode.kind);
+      setCurrentNodes(response.items);
+      setNextPageToken(response.nextPageToken);
+      setHasMore(response.hasMore);
+      setCurrentContext({ type: 'navigation', nodeId: targetNode.id, nodeKind: targetNode.kind });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load children');
     } finally {
@@ -160,8 +214,11 @@ export function ResourcePicker({
     setError(null);
     
     try {
-      const results = await adapter.search(query);
-      setCurrentNodes(results);
+      const response: PaginatedResponse<ResourceNode> = await adapter.search(query);
+      setCurrentNodes(response.items);
+      setNextPageToken(response.nextPageToken);
+      setHasMore(response.hasMore);
+      setCurrentContext({ type: 'search', query });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Search failed');
     } finally {
@@ -241,17 +298,38 @@ export function ResourcePicker({
         )}
 
         {!loading && !error && currentNodes.length > 0 && (
-          <div className="resource-list">
-            {currentNodes.map(node => (
-              <ResourceItem
-                key={node.id}
-                node={node}
-                selected={selectedIds.has(node.id)}
-                onSelect={handleSelect}
-                onNavigate={handleNavigate}
-              />
-            ))}
-          </div>
+          <>
+            <div className="resource-list">
+              {currentNodes.map(node => (
+                <ResourceItem
+                  key={node.id}
+                  node={node}
+                  selected={selectedIds.has(node.id)}
+                  onSelect={handleSelect}
+                  onNavigate={handleNavigate}
+                />
+              ))}
+            </div>
+            
+            {hasMore && (
+              <div className="load-more-container">
+                <button 
+                  onClick={handleLoadMore} 
+                  disabled={loadingMore}
+                  className="load-more-button"
+                >
+                  {loadingMore ? (
+                    <>
+                      <Loader className="spinner" size={16} />
+                      <span>Loading more...</span>
+                    </>
+                  ) : (
+                    <span>Load More</span>
+                  )}
+                </button>
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>

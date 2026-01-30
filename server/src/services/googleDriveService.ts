@@ -1,6 +1,6 @@
 import { config } from '../config.js';
 import { tokenService } from './tokenService.js';
-import { ResourceNode, ContentProvider } from '../types/index.js';
+import { ResourceNode, ContentProvider, PaginatedResponse } from '../types/index.js';
 
 interface GoogleDriveFile {
   id: string;
@@ -69,7 +69,7 @@ class GoogleDriveService implements ContentProvider {
   /**
    * Get root nodes (My Drive + Shared Drives)
    */
-  async getRootNodes(): Promise<ResourceNode[]> {
+  async getRootNodes(pageToken?: string): Promise<PaginatedResponse<ResourceNode>> {
     const nodes: ResourceNode[] = [];
 
     // Add "My Drive" as a special root node
@@ -86,7 +86,15 @@ class GoogleDriveService implements ContentProvider {
 
     // Try to fetch Shared Drives if user has access
     try {
-      const response = await this.driveFetch('/drives?pageSize=100');
+      const params = new URLSearchParams({
+        pageSize: '100',
+      });
+      
+      if (pageToken) {
+        params.append('pageToken', pageToken);
+      }
+      
+      const response = await this.driveFetch(`/drives?${params.toString()}`);
       const data = await response.json();
       
       if (data.drives && Array.isArray(data.drives)) {
@@ -105,17 +113,27 @@ class GoogleDriveService implements ContentProvider {
           });
         }
       }
+      
+      // Return paginated response with shared drives pagination
+      return {
+        items: nodes,
+        nextPageToken: data.nextPageToken,
+        hasMore: !!data.nextPageToken,
+      };
     } catch (error) {
       console.log('No shared drives or insufficient permissions:', error);
+      // Return just My Drive without pagination
+      return {
+        items: nodes,
+        hasMore: false,
+      };
     }
-
-    return nodes;
   }
 
   /**
    * Get children of a node
    */
-  async getChildren(nodeId: string, nodeKind: string): Promise<ResourceNode[]> {
+  async getChildren(nodeId: string, nodeKind: string, pageToken?: string): Promise<PaginatedResponse<ResourceNode>> {
     let query: string;
     
     if (nodeKind === 'drive' || nodeId === 'root') {
@@ -128,15 +146,22 @@ class GoogleDriveService implements ContentProvider {
       // Folder
       query = `'${nodeId}' in parents and trashed=false`;
     } else {
-      return [];
+      return {
+        items: [],
+        hasMore: false,
+      };
     }
 
     const params = new URLSearchParams({
       q: query,
-      fields: 'files(id,name,mimeType,parents,description,iconLink,webViewLink)',
+      fields: 'nextPageToken,files(id,name,mimeType,parents,description,iconLink,webViewLink)',
       pageSize: '100',
       orderBy: 'folder,name',
     });
+
+    if (pageToken) {
+      params.append('pageToken', pageToken);
+    }
 
     // For shared drives, add corpora and driveId parameters
     if (nodeKind === 'shared_drive') {
@@ -150,33 +175,51 @@ class GoogleDriveService implements ContentProvider {
     const data = await response.json();
 
     if (!data.files || !Array.isArray(data.files)) {
-      return [];
+      return {
+        items: [],
+        hasMore: false,
+      };
     }
 
-    return data.files.map(file => this.toResourceNode(file));
+    return {
+      items: data.files.map(file => this.toResourceNode(file)),
+      nextPageToken: data.nextPageToken,
+      hasMore: !!data.nextPageToken,
+    };
   }
 
   /**
    * Search for files
    */
-  async search(query: string): Promise<ResourceNode[]> {
+  async search(query: string, pageToken?: string): Promise<PaginatedResponse<ResourceNode>> {
     const searchQuery = `name contains '${query.replace(/'/g, "\\'")}' and trashed=false`;
     
     const params = new URLSearchParams({
       q: searchQuery,
-      fields: 'files(id,name,mimeType,parents,description,iconLink,webViewLink)',
+      fields: 'nextPageToken,files(id,name,mimeType,parents,description,iconLink,webViewLink)',
       pageSize: '50',
       orderBy: 'folder,name',
     });
+
+    if (pageToken) {
+      params.append('pageToken', pageToken);
+    }
 
     const response = await this.driveFetch(`/files?${params.toString()}`);
     const data = await response.json();
 
     if (!data.files || !Array.isArray(data.files)) {
-      return [];
+      return {
+        items: [],
+        hasMore: false,
+      };
     }
 
-    return data.files.map(file => this.toResourceNode(file));
+    return {
+      items: data.files.map(file => this.toResourceNode(file)),
+      nextPageToken: data.nextPageToken,
+      hasMore: !!data.nextPageToken,
+    };
   }
 }
 

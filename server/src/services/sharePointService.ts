@@ -1,6 +1,6 @@
 import { config } from '../config.js';
 import { tokenService } from './tokenService.js';
-import { ResourceNode, ContentProvider } from '../types/index.js';
+import { ResourceNode, ContentProvider, PaginatedResponse } from '../types/index.js';
 
 interface SharePointSite {
   id: string;
@@ -85,7 +85,7 @@ class SharePointService implements ContentProvider {
   /**
    * Get root nodes (Sites)
    */
-  async getRootNodes(): Promise<ResourceNode[]> {
+  async getRootNodes(pageToken?: string): Promise<PaginatedResponse<ResourceNode>> {
     const nodes: ResourceNode[] = [];
 
     // Get user's OneDrive
@@ -112,7 +112,9 @@ class SharePointService implements ContentProvider {
 
     // Get SharePoint sites the user has access to
     try {
-      const response = await this.graphFetch('/sites?search=*');
+      // Use pageToken (which is the full @odata.nextLink URL for SharePoint)
+      const endpoint = pageToken || '/sites?search=*';
+      const response = await this.graphFetch(endpoint);
       const data = await response.json();
       
       if (data.value && Array.isArray(data.value)) {
@@ -132,83 +134,146 @@ class SharePointService implements ContentProvider {
           });
         }
       }
+      
+      // SharePoint uses @odata.nextLink for pagination
+      const nextLink = data['@odata.nextLink'];
+      // Extract just the path portion if it's a full URL
+      const nextPageToken = nextLink ? nextLink.replace(config.sharepoint.apiBase, '') : undefined;
+      
+      return {
+        items: nodes,
+        nextPageToken,
+        hasMore: !!nextPageToken,
+      };
     } catch (error) {
       console.log('Could not fetch SharePoint sites:', error);
+      return {
+        items: nodes,
+        hasMore: false,
+      };
     }
-
-    return nodes;
   }
 
   /**
    * Get children of a node
    */
-  async getChildren(nodeId: string, nodeKind: string): Promise<ResourceNode[]> {
+  async getChildren(nodeId: string, nodeKind: string, pageToken?: string): Promise<PaginatedResponse<ResourceNode>> {
     if (nodeKind === 'site') {
       // Get document libraries (drives) for a site
-      const response = await this.graphFetch(`/sites/${nodeId}/drives`);
+      const endpoint = pageToken || `/sites/${nodeId}/drives`;
+      const response = await this.graphFetch(endpoint);
       const data = await response.json();
       
       if (!data.value || !Array.isArray(data.value)) {
-        return [];
+        return {
+          items: [],
+          hasMore: false,
+        };
       }
 
-      return (data.value as SharePointDrive[]).map(drive => ({
-        id: drive.id,
-        provider: 'sharepoint',
-        kind: 'library',
-        name: drive.name,
-        isContainer: true,
-        isSelectable: false,
-        childrenHint: 'lazy',
-        metadata: {
-          driveType: drive.driveType,
-          description: drive.description,
-          webUrl: drive.webUrl,
-        },
-      }));
+      const nextLink = data['@odata.nextLink'];
+      const nextPageToken = nextLink ? nextLink.replace(config.sharepoint.apiBase, '') : undefined;
+
+      return {
+        items: (data.value as SharePointDrive[]).map(drive => ({
+          id: drive.id,
+          provider: 'sharepoint',
+          kind: 'library',
+          name: drive.name,
+          isContainer: true,
+          isSelectable: false,
+          childrenHint: 'lazy',
+          metadata: {
+            driveType: drive.driveType,
+            description: drive.description,
+            webUrl: drive.webUrl,
+          },
+        })),
+        nextPageToken,
+        hasMore: !!nextPageToken,
+      };
     } else if (nodeKind === 'library' || nodeKind === 'onedrive') {
       // Get root items of a document library or OneDrive
-      const response = await this.graphFetch(`/drives/${nodeId}/root/children`);
+      const endpoint = pageToken || `/drives/${nodeId}/root/children`;
+      const response = await this.graphFetch(endpoint);
       const data = await response.json();
       
       if (!data.value || !Array.isArray(data.value)) {
-        return [];
+        return {
+          items: [],
+          hasMore: false,
+        };
       }
 
-      return (data.value as SharePointDriveItem[]).map(item => this.toResourceNode(item, nodeId));
+      const nextLink = data['@odata.nextLink'];
+      const nextPageToken = nextLink ? nextLink.replace(config.sharepoint.apiBase, '') : undefined;
+
+      return {
+        items: (data.value as SharePointDriveItem[]).map(item => this.toResourceNode(item, nodeId)),
+        nextPageToken,
+        hasMore: !!nextPageToken,
+      };
     } else if (nodeKind === 'folder') {
       // Get children of a folder - need driveId from metadata
       // For now, we'll parse it from the node structure
       // In a real implementation, you'd pass metadata through the API
-      const response = await this.graphFetch(`/drives/${nodeId}/items/${nodeId}/children`);
+      const endpoint = pageToken || `/drives/${nodeId}/items/${nodeId}/children`;
+      const response = await this.graphFetch(endpoint);
       const data = await response.json();
       
       if (!data.value || !Array.isArray(data.value)) {
-        return [];
+        return {
+          items: [],
+          hasMore: false,
+        };
       }
 
-      return (data.value as SharePointDriveItem[]).map(item => this.toResourceNode(item));
+      const nextLink = data['@odata.nextLink'];
+      const nextPageToken = nextLink ? nextLink.replace(config.sharepoint.apiBase, '') : undefined;
+
+      return {
+        items: (data.value as SharePointDriveItem[]).map(item => this.toResourceNode(item)),
+        nextPageToken,
+        hasMore: !!nextPageToken,
+      };
     }
 
-    return [];
+    return {
+      items: [],
+      hasMore: false,
+    };
   }
 
   /**
    * Search for files
    */
-  async search(query: string): Promise<ResourceNode[]> {
+  async search(query: string, pageToken?: string): Promise<PaginatedResponse<ResourceNode>> {
     try {
-      const response = await this.graphFetch(`/me/drive/root/search(q='${encodeURIComponent(query)}')?$top=50`);
+      const endpoint = pageToken || `/me/drive/root/search(q='${encodeURIComponent(query)}')?$top=50`;
+      const response = await this.graphFetch(endpoint);
       const data = await response.json();
 
       if (!data.value || !Array.isArray(data.value)) {
-        return [];
+        return {
+          items: [],
+          hasMore: false,
+        };
       }
 
-      return (data.value as SharePointDriveItem[]).map(item => this.toResourceNode(item));
+      const nextLink = data['@odata.nextLink'];
+      const nextPageToken = nextLink ? nextLink.replace(config.sharepoint.apiBase, '') : undefined;
+
+      return {
+        items: (data.value as SharePointDriveItem[]).map(item => this.toResourceNode(item)),
+        nextPageToken,
+        hasMore: !!nextPageToken,
+      };
     } catch (error) {
       console.error('SharePoint search error:', error);
-      return [];
+      return {
+        items: [],
+        hasMore: false,
+      };
     }
   }
 }
